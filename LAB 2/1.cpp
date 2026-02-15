@@ -1,170 +1,166 @@
 #include <chrono>
 #include <iostream>
+#include <ostream>
 #include <random>
 #include <vector>
-#include <algorithm>
-#include <string>
+#include <format>
 #include <omp.h>
+#define SQUARE(a) (a*a)
+#define TOTAL_PARTICLES 1e4
 
-constexpr int SEQUQNCE_LENGTH{static_cast<int>(1e4)};
-constexpr int MATCH{3};
-constexpr int MISMATCH{-3};
-constexpr int GAP{-2};
-constexpr char POSSIBLE[4] {'A', 'T', 'G', 'C'};
-constexpr int tile_sizes[7] {32, 64, 96, 128, 192, 256, 512};
+constexpr double EPSILON{1.0};
+constexpr double SIGMA{1.0};
+constexpr double SIGMASQ{SQUARE(SIGMA)};
+struct vec3_t {
+        double x{},y{},z{};
 
-auto get_random_number() -> int {
+        vec3_t() = default;
+        vec3_t(double x, double y, double z): x{x}, y{y}, z{z} {}
+
+        vec3_t operator+(const vec3_t& other) const { return {x + other.x, y + other.y, z + other.z}; }
+        vec3_t operator-(const vec3_t& other) const { return {x - other.x, y - other.y, z - other.z}; }
+        vec3_t& operator+=(const vec3_t& other) {
+                x += other.x;
+                y += other.y;
+                z += other.z;
+                return *this;
+        }
+        vec3_t& operator-=(const vec3_t& other) {
+                x -= other.x;
+                y -= other.y;
+                z -= other.z;
+                return *this;
+        }
+        vec3_t operator*(double scalar) const { return {x * scalar, y * scalar, z * scalar}; }
+        friend auto operator<<(std::ostream& os, const vec3_t& obj) -> std::ostream&;
+};
+
+auto operator<<(std::ostream& os, const vec3_t& obj) -> std::ostream& {
+        os << std::format("({:.3f})i + ({:.3f})j + ({:.3f})k\n", obj.x, obj.y, obj.z);
+        return os;
+}
+
+struct Particles {
+        std::vector<vec3_t> position{};
+        std::vector<vec3_t> force{};
+};
+
+auto get_random_number() -> double {
         static thread_local std::mt19937 mt{std::random_device{}()};
-        static thread_local std::uniform_int_distribution<int> range{0, 3};
+        static thread_local std::uniform_real_distribution<double> range{-5.0, 5.0};
         return range(mt);
 }
 
-auto generate_random_sequence() -> std::string {
-        std::string str(SEQUQNCE_LENGTH, 'A');
+auto generate_random_vector() -> vec3_t {
+        vec3_t random_vector{get_random_number(), get_random_number(), get_random_number()};
+        return random_vector;
+}
+
+auto init_particles(Particles& particles) -> void {
+        int n{static_cast<int>(particles.position.size())};
         #pragma omp parallel for
-        for(int i = 0; i<SEQUQNCE_LENGTH; ++i) {
-                str[i] = POSSIBLE[get_random_number()];
+        for(int i = 0; i<n; ++i){
+                particles.position[i] = generate_random_vector();
+                particles.force[i] = {0.0, 0.0, 0.0};
         }
-        return str;
-}
+};
 
-auto process_tile(int block_row, int block_col, const std::string& seqA, const std::string& seqB, int tile_size,
-                  std::vector<std::vector<int>>& score_matrix, int& global_max_score) -> void {
+auto compute_potential_and_force_sequential(Particles& particles, double& total_energy) -> std::chrono::duration<double, std::milli> {
+        total_energy = 0.0;
+        int n{static_cast<int>(particles.position.size())};
 
-    int start_i{block_row * tile_size + 1};
-    int start_j{block_col * tile_size + 1};
+        std::cout << "Using No Threading\n";
+        auto no_start{std::chrono::steady_clock::now()};
+        for(int i{0}; i<n;++i) {
+                vec3_t current_force{0.0, 0.0, 0.0};
+                for(int j{0}; j<n; ++j) {
+                        if(i == j) continue;
+                        vec3_t delta{particles.position[i] - particles.position[j]};
 
-    int end_i{std::min((int)seqA.length() + 1, start_i + tile_size)};
-    int end_j{std::min((int)seqB.length() + 1, start_j + tile_size)};
+                        double r2{SQUARE(delta.x) + SQUARE(delta.y) + SQUARE(delta.z)};
 
-    int local_max{0};
+                        if (r2 < 1e-10) continue;
+                        double r2_inv{1.0/r2};
+                        double s2_inv{SIGMASQ*r2_inv};
+                        double s6_inv{SQUARE(s2_inv) * s2_inv};
+                        double s12_inv{SQUARE(s6_inv)};
 
-    for (int i = start_i; i < end_i; ++i) {
-        for (int j = start_j; j < end_j; ++j) {
+                        double pair_energy{4 * EPSILON * (s12_inv - s6_inv)};
+                        total_energy += pair_energy;
 
-            int score_diag = score_matrix[i-1][j-1] + ((seqA[i-1] == seqB[j-1]) ? MATCH : MISMATCH);
-            int score_up   = score_matrix[i-1][j] + GAP;
-            int score_left = score_matrix[i][j-1] + GAP;
+                        double force_scalar{(24.0 * EPSILON * r2_inv) * (2.0 * s12_inv - s6_inv)};
+                        vec3_t force_vec{delta * force_scalar};
 
-            int current_score = std::max({0, score_diag, score_up, score_left});
-
-            score_matrix[i][j] = current_score;
-            local_max = std::max(local_max, current_score);
-        }
-    }
-
-    if (local_max > global_max_score) {
-        #pragma omp critical
-        {
-            if (local_max > global_max_score) {
-                global_max_score = local_max;
-            }
-        }
-    }
-}
-
-auto dna_sequqnce_allignment_sequential(const std::string& seqA, const std::string& seqB) -> std::chrono::duration<double, std::milli> {
-        int rows{static_cast<int>(seqA.length() + 1)};
-        int cols{static_cast<int>(seqB.length() + 1)};
-        std::vector<int> prev_row(cols, 0);
-        std::vector<int> curr_row(cols, 0);
-
-        int max_score{0};
-
-        auto start{std::chrono::steady_clock::now()};
-        for (int i = 1; i < rows; ++i) {
-                for (int j = 1; j < cols; ++j) {
-
-                        int score_diag = prev_row[j-1] +
-                                ((seqA[i-1] == seqB[j-1]) ? MATCH : MISMATCH);
-
-                        int score_up = prev_row[j] + GAP;
-
-                        int score_left = curr_row[j-1] + GAP;
-
-                        int current_val = std::max({0, score_diag, score_up, score_left});
-
-                        curr_row[j] = current_val;
-                        max_score = std::max(max_score, current_val);
+                        current_force += force_vec;
                 }
-
-                prev_row = curr_row;
-                std::fill(curr_row.begin(), curr_row.end(), 0);
+                particles.force[i] = current_force;
         }
-        auto end{std::chrono::steady_clock::now()};
-        std::chrono::duration<double, std::milli> ms{end-start};
-        std::cout << std::format("Score: {}\n", max_score);
+        auto no_end{std::chrono::steady_clock::now()};
+        std::chrono::duration<double, std::milli> ms{no_end - no_start};
         std::cout << std::format("Execution time: {:.2f}ms\n", ms.count());
+        std::cout << std::format("Total Energy: {}\n", total_energy * 0.5);
         return ms;
 }
 
-auto dna_sequence_allignment_parallel(const std::string& seqA, const std::string& seqB, int tile_size) -> std::chrono::duration<double, std::milli> {
-        int rows{static_cast<int>(seqA.length() + 1)};
-        int cols{static_cast<int>(seqB.length() + 1)};
+auto compute_potential_and_force_parallel(Particles& particles, double& total_energy, int num_threads) -> std::chrono::duration<double, std::milli> {
+        total_energy = 0.0;
+        int n{static_cast<int>(particles.position.size())};
 
-        std::vector<std::vector<int>> matrix(rows, std::vector<int>(cols, 0));
-
-        int n_block_rows{(rows - 1 + tile_size - 1) / tile_size};
-        int n_block_cols{(cols - 1 + tile_size - 1) / tile_size};
-
-        std::vector<int> deps(n_block_rows * n_block_cols, 0);
-
-        int dummy_root = 0;
-
-        int global_max_score{0};
-
-        auto start{std::chrono::steady_clock::now()};
-        #pragma omp parallel
-        {
-                #pragma omp single
-                {
-                        for (int i = 0; i < n_block_rows; ++i) {
-                                for (int j = 0; j < n_block_cols; ++j) {
-
-                                        int self_idx = i * n_block_cols + j;
-                                        int* self = &deps[self_idx];
-
-                                        int* top = (i == 0) ? &dummy_root : &deps[(i-1) * n_block_cols + j];
-
-                                        int* left = (j == 0) ? &dummy_root : &deps[i * n_block_cols + (j-1)];
-
-                                        #pragma omp task \
-                                        depend(in: *top) \
-                                        depend(in: *left) \
-                                        depend(out: *self)
-                                        {
-                                                process_tile(i, j, seqA, seqB, tile_size, matrix, global_max_score);
-                                        }
-                                }
-                        }
-                }
+        #pragma omp parallel for
+        for(int i = 0; i<n; ++i){
+                particles.force[i] = {0.0, 0.0, 0.0};
         }
-        auto end{std::chrono::steady_clock::now()};
-        std::chrono::duration<double, std::milli> ms{end-start};
-        std::cout << std::format("Score: {}\n", global_max_score);
+
+        total_energy = 0.0;
+        std::cout << std::format("With {} threads\n", num_threads);
+        auto th_start{std::chrono::steady_clock::now()};
+        #pragma omp parallel for reduction(+:total_energy) schedule(dynamic) num_threads(num_threads)
+        for(int i = 0; i<n;++i) {
+                vec3_t current_force{0.0, 0.0, 0.0};
+                for(int j = 0; j<n; ++j) {
+                        if(i == j) continue;
+                        vec3_t delta{particles.position[i] - particles.position[j]};
+
+                        double r2{SQUARE(delta.x) + SQUARE(delta.y) + SQUARE(delta.z)};
+
+                        if (r2 < 1e-10) continue;
+                        double r2_inv{1.0/r2};
+                        double s2_inv{SIGMASQ*r2_inv};
+                        double s6_inv{SQUARE(s2_inv) * s2_inv};
+                        double s12_inv{SQUARE(s6_inv)};
+
+                        double pair_energy{4 * EPSILON * (s12_inv - s6_inv)};
+                        total_energy += pair_energy;
+
+                        double force_scalar{(24.0 * EPSILON * r2_inv) * (2.0 * s12_inv - s6_inv)};
+                        vec3_t force_vec{delta * force_scalar};
+
+                        current_force += force_vec;
+                }
+                particles.force[i] = current_force;
+        }
+        auto th_end{std::chrono::steady_clock::now()};
+        std::chrono::duration<double, std::milli> ms{th_end - th_start};
         std::cout << std::format("Execution time: {:.2f}ms\n", ms.count());
+        std::cout << std::format("Total Energy: {}\n", total_energy * 0.5);
         return ms;
 }
 
-auto main() -> int {
-        std::string seqA{generate_random_sequence()};
-        std::string seqB{generate_random_sequence()};
-
-        std::cout << "With No thearding\n";
-        auto seq_time{dna_sequqnce_allignment_sequential(seqA, seqB)};
+auto main(void) -> int {
+        Particles particles{};
+        particles.position.resize(TOTAL_PARTICLES);
+        particles.force.resize(TOTAL_PARTICLES);
+        init_particles(particles);
         int max_threads{omp_get_max_threads()};
-        std::cout << "\nWavefront optimized\n";
-        for(int num_threads{2}; num_threads<max_threads; num_threads += 2) {
-                omp_set_num_threads(num_threads);
-                std::cout << std::format("With {} threads\n", num_threads);
-                for(int  i{0}; i<7;++i) {
-                        std::cout << std::format("{} x {} tile size\n", tile_sizes[i], tile_sizes[i]);
-                        auto par_time{dna_sequence_allignment_parallel(seqA, seqB, tile_sizes[i])};
-                        auto speed_up{seq_time.count()/par_time.count()};
-                        std::cout << std::format("Speed Up: {:.2f}x\n", speed_up);
-                        std::cout << std::format("Throughput: {:.2f}\n", (SEQUQNCE_LENGTH*SEQUQNCE_LENGTH)/par_time.count());
-                        std::cout << std::format("Efficiency: {:.2f}\n\n", speed_up/num_threads);
-                }
+        double total_energy{0.0};
+        auto seq_ms{compute_potential_and_force_sequential(particles, total_energy)};
+        std::cout << '\n';
+        for(int num_threads{2}; num_threads <= max_threads; num_threads += 2) {
+                auto par_ms{compute_potential_and_force_parallel(particles, total_energy, num_threads)};
+                double speed_up{seq_ms.count()/par_ms.count()};
+                std::cout << std::format("Speed Up: {:.2f}x\n", speed_up);
+                std::cout << std::format("Throughput: {:.2f}\n", TOTAL_PARTICLES/par_ms.count());
+                std::cout << std::format("Efficiency: {:.2f}\n\n", speed_up/num_threads);
         }
         return 0;
 }

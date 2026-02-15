@@ -1,166 +1,120 @@
-#include <chrono>
 #include <iostream>
-#include <ostream>
-#include <random>
 #include <vector>
-#include <format>
+#include <cmath>
 #include <omp.h>
-#define SQUARE(a) (a*a)
-#define TOTAL_PARTICLES 1e4
+#include <chrono>
+#include <iomanip>
+#include <string>
+#include <format>
 
-constexpr double EPSILON{1.0};
-constexpr double SIGMA{1.0};
-constexpr double SIGMASQ{SQUARE(SIGMA)};
-struct vec3_t {
-        double x{},y{},z{};
+constexpr int N{2000};
+constexpr int STEPS{500};
+constexpr double ALPHA{0.01};
+constexpr double DX{1.0};
+constexpr double DT{0.1};
+constexpr int CHUNK_SIZE{64};
 
-        vec3_t() = default;
-        vec3_t(double x, double y, double z): x{x}, y{y}, z{z} {}
-
-        vec3_t operator+(const vec3_t& other) const { return {x + other.x, y + other.y, z + other.z}; }
-        vec3_t operator-(const vec3_t& other) const { return {x - other.x, y - other.y, z - other.z}; }
-        vec3_t& operator+=(const vec3_t& other) {
-                x += other.x;
-                y += other.y;
-                z += other.z;
-                return *this;
-        }
-        vec3_t& operator-=(const vec3_t& other) {
-                x -= other.x;
-                y -= other.y;
-                z -= other.z;
-                return *this;
-        }
-        vec3_t operator*(double scalar) const { return {x * scalar, y * scalar, z * scalar}; }
-        friend auto operator<<(std::ostream& os, const vec3_t& obj) -> std::ostream&;
+struct SimResult {
+        double duration_ms;
+        double total_energy;
 };
 
-auto operator<<(std::ostream& os, const vec3_t& obj) -> std::ostream& {
-        os << std::format("({:.3f})i + ({:.3f})j + ({:.3f})k\n", obj.x, obj.y, obj.z);
-        return os;
-}
-
-struct Particles {
-        std::vector<vec3_t> position{};
-        std::vector<vec3_t> force{};
+struct ScheduleConfig {
+        omp_sched_t type;
+        int chunk_size;
+        std::string name;
 };
 
-auto get_random_number() -> double {
-        static thread_local std::mt19937 mt{std::random_device{}()};
-        static thread_local std::uniform_real_distribution<double> range{-5.0, 5.0};
-        return range(mt);
-}
+auto run_simulation(int num_threads, omp_sched_t sched_type, int chunk_size) -> SimResult {
+        std::vector<double> T(N * N, 0.0);
+        std::vector<double> T_next(N * N, 0.0);
 
-auto generate_random_vector() -> vec3_t {
-        vec3_t random_vector{get_random_number(), get_random_number(), get_random_number()};
-        return random_vector;
-}
+        int center{N / 2};
+        int radius{N / 10};
 
-auto init_particles(Particles& particles) -> void {
-        int n{static_cast<int>(particles.position.size())};
-        #pragma omp parallel for
-        for(int i = 0; i<n; ++i){
-                particles.position[i] = generate_random_vector();
-                particles.force[i] = {0.0, 0.0, 0.0};
-        }
-};
-
-auto compute_potential_and_force_sequential(Particles& particles, double& total_energy) -> std::chrono::duration<double, std::milli> {
-        total_energy = 0.0;
-        int n{static_cast<int>(particles.position.size())};
-
-        std::cout << "Using No Threading\n";
-        auto no_start{std::chrono::steady_clock::now()};
-        for(int i{0}; i<n;++i) {
-                vec3_t current_force{0.0, 0.0, 0.0};
-                for(int j{0}; j<n; ++j) {
-                        if(i == j) continue;
-                        vec3_t delta{particles.position[i] - particles.position[j]};
-
-                        double r2{SQUARE(delta.x) + SQUARE(delta.y) + SQUARE(delta.z)};
-
-                        if (r2 < 1e-10) continue;
-                        double r2_inv{1.0/r2};
-                        double s2_inv{SIGMASQ*r2_inv};
-                        double s6_inv{SQUARE(s2_inv) * s2_inv};
-                        double s12_inv{SQUARE(s6_inv)};
-
-                        double pair_energy{4 * EPSILON * (s12_inv - s6_inv)};
-                        total_energy += pair_energy;
-
-                        double force_scalar{(24.0 * EPSILON * r2_inv) * (2.0 * s12_inv - s6_inv)};
-                        vec3_t force_vec{delta * force_scalar};
-
-                        current_force += force_vec;
+        #pragma omp parallel for schedule(static) num_threads(num_threads)
+        for (int i = 0; i < N; ++i) {
+                for (int j = 0; j < N; ++j) {
+                        if ((i - center)*(i - center) + (j - center)*(j - center) < radius*radius) {
+                                T[i * N + j] = 100.0;
+                        } else {
+                                T[i * N + j] = 0.0;
+                        }
                 }
-                particles.force[i] = current_force;
-        }
-        auto no_end{std::chrono::steady_clock::now()};
-        std::chrono::duration<double, std::milli> ms{no_end - no_start};
-        std::cout << std::format("Execution time: {:.2f}ms\n", ms.count());
-        std::cout << std::format("Total Energy: {}\n", total_energy * 0.5);
-        return ms;
-}
-
-auto compute_potential_and_force_parallel(Particles& particles, double& total_energy, int num_threads) -> std::chrono::duration<double, std::milli> {
-        total_energy = 0.0;
-        int n{static_cast<int>(particles.position.size())};
-
-        #pragma omp parallel for
-        for(int i = 0; i<n; ++i){
-                particles.force[i] = {0.0, 0.0, 0.0};
         }
 
-        total_energy = 0.0;
-        std::cout << std::format("With {} threads\n", num_threads);
-        auto th_start{std::chrono::steady_clock::now()};
-        #pragma omp parallel for reduction(+:total_energy) schedule(dynamic) num_threads(num_threads)
-        for(int i = 0; i<n;++i) {
-                vec3_t current_force{0.0, 0.0, 0.0};
-                for(int j = 0; j<n; ++j) {
-                        if(i == j) continue;
-                        vec3_t delta{particles.position[i] - particles.position[j]};
+        double cx {ALPHA * DT / (DX * DX)};
+        double cy {ALPHA * DT / (DX * DX)};
 
-                        double r2{SQUARE(delta.x) + SQUARE(delta.y) + SQUARE(delta.z)};
+        omp_set_num_threads(num_threads);
+        omp_set_schedule(sched_type, chunk_size);
 
-                        if (r2 < 1e-10) continue;
-                        double r2_inv{1.0/r2};
-                        double s2_inv{SIGMASQ*r2_inv};
-                        double s6_inv{SQUARE(s2_inv) * s2_inv};
-                        double s12_inv{SQUARE(s6_inv)};
+        auto start_time{std::chrono::high_resolution_clock::now()};
 
-                        double pair_energy{4 * EPSILON * (s12_inv - s6_inv)};
-                        total_energy += pair_energy;
+        for (int step{0}; step < STEPS; ++step) {
 
-                        double force_scalar{(24.0 * EPSILON * r2_inv) * (2.0 * s12_inv - s6_inv)};
-                        vec3_t force_vec{delta * force_scalar};
+        #pragma omp parallel for schedule(runtime)
+                for (int i = 1; i < N - 1; ++i) {
+                        for (int j = 1; j < N - 1; ++j) {
+                                int idx = i * N + j;
+                                int up = (i - 1) * N + j;
+                                int down = (i + 1) * N + j;
+                                int left = i * N + (j - 1);
+                                int right = i * N + (j + 1);
 
-                        current_force += force_vec;
+                                T_next[idx] = T[idx] +
+                                        cx * (T[up] - 2 * T[idx] + T[down]) +
+                                        cy * (T[left] - 2 * T[idx] + T[right]);
+                        }
                 }
-                particles.force[i] = current_force;
+                std::swap(T, T_next);
         }
-        auto th_end{std::chrono::steady_clock::now()};
-        std::chrono::duration<double, std::milli> ms{th_end - th_start};
-        std::cout << std::format("Execution time: {:.2f}ms\n", ms.count());
-        std::cout << std::format("Total Energy: {}\n", total_energy * 0.5);
-        return ms;
-}
 
-auto main(void) -> int {
-        Particles particles{};
-        particles.position.resize(TOTAL_PARTICLES);
-        particles.force.resize(TOTAL_PARTICLES);
-        init_particles(particles);
-        int max_threads{omp_get_max_threads()};
+        auto end_time{std::chrono::high_resolution_clock::now()};
+        std::chrono::duration<double, std::milli> duration{end_time - start_time};
+
         double total_energy{0.0};
-        auto seq_ms{compute_potential_and_force_sequential(particles, total_energy)};
-        std::cout << '\n';
-        for(int num_threads{2}; num_threads <= max_threads; num_threads += 2) {
-                auto par_ms{compute_potential_and_force_parallel(particles, total_energy, num_threads)};
-                double speed_up{seq_ms.count()/par_ms.count()};
-                std::cout << std::format("Speed Up: {:.2f}x\n", speed_up);
-                std::cout << std::format("Throughput: {:.2f}\n", TOTAL_PARTICLES/par_ms.count());
-                std::cout << std::format("Efficiency: {:.2f}\n\n", speed_up/num_threads);
+        #pragma omp parallel for reduction(+:total_energy) num_threads(num_threads)
+        for (int i = 0; i < N * N; ++i) {
+                total_energy += T[i];
+        }
+
+        return { duration.count(), total_energy };
+}
+
+auto main() -> int {
+        std::cout << "With No Threading\n";
+        SimResult seq_res = run_simulation(1, omp_sched_static, 0);
+
+        std::cout << std::format("Execution time: {:.2f}ms\n", seq_res.duration_ms);
+        std::cout << std::format("Total Energy: {:.4e}\n", seq_res.total_energy);
+
+        std::vector<ScheduleConfig> strategies {
+                {omp_sched_static, 0, "STATIC"},
+                {omp_sched_dynamic, CHUNK_SIZE, std::format("DYNAMIC (Chunk {})", CHUNK_SIZE)},
+                {omp_sched_guided, CHUNK_SIZE, std::format("GUIDED (Chunk {})", CHUNK_SIZE)}
+        };
+
+        int max_threads{omp_get_max_threads()};
+        if (max_threads < 2) max_threads = 12;
+
+        for (int t{2}; t <= max_threads; t += 2) {
+                std::cout << std::format("\nWith {} threads\n", t);
+                for (const auto& strat : strategies) {
+                        SimResult par_res{run_simulation(t, strat.type, strat.chunk_size)};
+                        double speed_up{seq_res.duration_ms / par_res.duration_ms};
+
+                        double ops = (double)N * N * STEPS;
+                        double throughput = ops / (par_res.duration_ms / 1000.0) / 1e6;
+
+                        double efficiency{speed_up / t};
+
+                        std::cout << std::format("[ {:<20} ]\n", strat.name);
+                        std::cout << std::format("Execution time: {:.2f}ms\n", par_res.duration_ms);
+                        std::cout << std::format("Speed Up:{:.2f}x\n", speed_up);
+                        std::cout << std::format("Throughput: {:.2f}\n", throughput);
+                        std::cout << std::format("Efficiency: {:.2f}\n", efficiency);
+                }
         }
         return 0;
 }
